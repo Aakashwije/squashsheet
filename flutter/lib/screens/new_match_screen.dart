@@ -4,6 +4,7 @@ import 'package:provider/provider.dart';
 import 'package:uuid/uuid.dart';
 
 import '../domain/match.dart';
+import '../domain/player.dart';
 import '../domain/types.dart';
 import '../state/match_store.dart';
 import '../theme/app_theme.dart';
@@ -31,6 +32,9 @@ class _NewMatchScreenState extends State<NewMatchScreen> {
   final _round = TextEditingController();
   final _court = TextEditingController();
   final _referee = TextEditingController();
+
+  final _nameFocusA = FocusNode();
+  final _nameFocusB = FocusNode();
 
   BestOf _bestOf = BestOf.five;
   Side _firstServer = Side.a;
@@ -64,12 +68,22 @@ class _NewMatchScreenState extends State<NewMatchScreen> {
     ]) {
       controller.dispose();
     }
+    _nameFocusA.dispose();
+    _nameFocusB.dispose();
     super.dispose();
   }
 
   String get _trimmedA => _nameA.text.trim();
   String get _trimmedB => _nameB.text.trim();
-  bool get _canStart => _trimmedA.isNotEmpty && _trimmedB.isNotEmpty;
+
+  /// The same person cannot play both sides, and letting it through would
+  /// resolve both refs to a single registry entry.
+  bool get _samePlayer =>
+      _trimmedA.isNotEmpty &&
+      normaliseName(_trimmedA) == normaliseName(_trimmedB);
+
+  bool get _canStart =>
+      _trimmedA.isNotEmpty && _trimmedB.isNotEmpty && !_samePlayer;
 
   String? _optional(TextEditingController controller) {
     final value = controller.text.trim();
@@ -275,11 +289,16 @@ class _NewMatchScreenState extends State<NewMatchScreen> {
               const SizedBox(height: Spacing.four),
 
               _SectionLabel('Players'),
-              _Field(
+              _PlayerNameField(
                 controller: _nameA,
+                focusNode: _nameFocusA,
                 placeholder: 'Player A',
                 semanticLabel: 'Player A name',
-                textCapitalization: TextCapitalization.words,
+                directory: store.directory,
+                onSelected: (player) {
+                  _clubA.text = player.club ?? '';
+                  _countryA.text = player.country ?? '';
+                },
               ),
               Row(
                 children: [
@@ -300,12 +319,25 @@ class _NewMatchScreenState extends State<NewMatchScreen> {
                   ),
                 ],
               ),
-              _Field(
+              _PlayerNameField(
                 controller: _nameB,
+                focusNode: _nameFocusB,
                 placeholder: 'Player B',
                 semanticLabel: 'Player B name',
-                textCapitalization: TextCapitalization.words,
+                directory: store.directory,
+                onSelected: (player) {
+                  _clubB.text = player.club ?? '';
+                  _countryB.text = player.country ?? '';
+                },
               ),
+              if (_samePlayer)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: Spacing.two),
+                  child: Text(
+                    'Both players have the same name.',
+                    style: AppText.small.copyWith(color: colors.danger),
+                  ),
+                ),
               Row(
                 children: [
                   Expanded(
@@ -438,18 +470,128 @@ class _SectionLabel extends StatelessWidget {
   }
 }
 
+/// A name field that suggests players already in the registry.
+///
+/// Picking a suggestion is what pins the match to an existing player rather
+/// than creating a near-duplicate of them.
+class _PlayerNameField extends StatelessWidget {
+  const _PlayerNameField({
+    required this.controller,
+    required this.focusNode,
+    required this.placeholder,
+    required this.semanticLabel,
+    required this.directory,
+    required this.onSelected,
+  });
+
+  final TextEditingController controller;
+  final FocusNode focusNode;
+  final String placeholder;
+  final String semanticLabel;
+  final PlayerDirectory directory;
+  final ValueChanged<Player> onSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+
+    // The options overlay sits in an Overlay, which offers unbounded
+    // constraints — it needs an explicit width and height of its own or
+    // layout cannot resolve.
+    return LayoutBuilder(
+      builder: (context, constraints) => _autocomplete(
+        context,
+        colors,
+        constraints.maxWidth,
+      ),
+    );
+  }
+
+  Widget _autocomplete(BuildContext context, AppColors colors, double width) {
+    return RawAutocomplete<Player>(
+      textEditingController: controller,
+      focusNode: focusNode,
+      displayStringForOption: (player) => player.fullName,
+      optionsBuilder: (value) {
+        // An exact match needs no suggesting — the name is already right.
+        final matches = directory.search(value.text);
+        if (matches.length == 1 &&
+            normaliseName(matches.first.fullName) ==
+                normaliseName(value.text)) {
+          return const Iterable<Player>.empty();
+        }
+        return matches;
+      },
+      onSelected: onSelected,
+      fieldViewBuilder: (context, controller, focusNode, onSubmitted) {
+        return _Field(
+          controller: controller,
+          focusNode: focusNode,
+          placeholder: placeholder,
+          semanticLabel: semanticLabel,
+          textCapitalization: TextCapitalization.words,
+          onSubmitted: (_) => onSubmitted(),
+        );
+      },
+      optionsViewBuilder: (context, onSelected, options) {
+        return Align(
+          alignment: Alignment.topLeft,
+          child: Material(
+            elevation: 4,
+            borderRadius: BorderRadius.circular(Spacing.three),
+            child: SizedBox(
+              width: width,
+              height: (options.length * 64.0).clamp(64.0, 208.0),
+              child: ListView.builder(
+                padding: EdgeInsets.zero,
+                itemCount: options.length,
+                itemBuilder: (context, index) {
+                  final player = options.elementAt(index);
+                  final detail = [player.country, player.club]
+                      .where((part) => part != null && part.trim().isNotEmpty)
+                      .join(' · ');
+
+                  return ListTile(
+                    dense: true,
+                    title: Text(
+                      player.fullName,
+                      style: AppText.smallBold.copyWith(color: colors.text),
+                    ),
+                    subtitle: detail.isEmpty
+                        ? null
+                        : Text(
+                            detail,
+                            style: AppText.caption
+                                .copyWith(color: colors.textSecondary),
+                          ),
+                    onTap: () => onSelected(player),
+                  );
+                },
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
 class _Field extends StatelessWidget {
   const _Field({
     required this.controller,
     required this.placeholder,
     required this.semanticLabel,
     this.textCapitalization = TextCapitalization.none,
+    this.focusNode,
+    this.onSubmitted,
   });
 
   final TextEditingController controller;
   final String placeholder;
   final String semanticLabel;
   final TextCapitalization textCapitalization;
+  final FocusNode? focusNode;
+  final ValueChanged<String>? onSubmitted;
 
   @override
   Widget build(BuildContext context) {
@@ -462,6 +604,8 @@ class _Field extends StatelessWidget {
         textField: true,
         child: TextField(
           controller: controller,
+          focusNode: focusNode,
+          onSubmitted: onSubmitted,
           textCapitalization: textCapitalization,
           autocorrect: false,
           style: AppText.body.copyWith(color: colors.text),

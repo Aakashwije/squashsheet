@@ -22,7 +22,7 @@ Then, from `flutter/`:
 ```bash
 flutter pub get
 flutter run          # pick a device when prompted
-flutter test         # 71 tests
+flutter test         # 109 tests
 flutter analyze      # lints and type checks
 flutter build web    # or ios / apk / macos
 ```
@@ -107,6 +107,30 @@ capped at 200, newest first.
 The store writes to history when a match completes and removes it again if the
 deciding rally is undone, so history contains completed matches and nothing
 else.
+
+### Player identity
+
+A `PlayerRef` inside a match is a record of *what was typed at the time*. A
+`Player` in the registry (`flutter/lib/domain/player.dart`) is the club's
+canonical record of a person. Resolution goes: pinned registry id, then the
+normalised spelling, then nothing.
+
+That indirection is the point. Merging two duplicates rewrites **no stored
+match** — it only re-points the aliases, so a merge can never corrupt a
+scorecard. Normalising folds case, padding, and repeated inner spaces, so
+`"Ali Farag"`, `"ali farag"`, and `"Ali  Farag"` were never separate people to
+begin with.
+
+Match setup autocompletes from the registry; picking a suggestion pins the
+match to that player and fills in their club and country. Anything typed fresh
+is registered on the spot, and history that predates the registry is backfilled
+on first launch by the same normalised-name rule profiles already used — so
+grouping does not change, only what the directory knows about.
+
+Two genuinely different people who share a name are distinguishable going
+forward, because picking each from autocomplete pins a different id. In history
+written before the registry existed they are indistinguishable, and merging is
+the wrong tool there — that limit is inherent to names as identity.
 
 ### The scorecard PDF
 

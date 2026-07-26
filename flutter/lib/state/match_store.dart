@@ -6,6 +6,7 @@
 /// never loses a rally.
 library;
 
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
@@ -13,9 +14,11 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 
 import '../domain/match.dart';
+import '../domain/player.dart';
 import '../domain/types.dart';
 import '../domain/validation.dart';
 import 'match_history.dart';
+import 'player_directory_storage.dart';
 
 const String currentMatchKey = 'squashsheet:current-match:v1';
 
@@ -53,20 +56,25 @@ class MatchStore extends ChangeNotifier {
   MatchStore({
     SharedPreferencesAsync? preferences,
     MatchHistoryStorage? historyStorage,
+    PlayerDirectoryStorage? playerStorage,
     Uuid? uuid,
   })  : _preferences = preferences ?? SharedPreferencesAsync(),
         _uuid = uuid ?? const Uuid() {
     _history = historyStorage ??
         MatchHistoryStorage(preferences: _preferences);
+    _playerStorage =
+        playerStorage ?? PlayerDirectoryStorage(preferences: _preferences);
   }
 
   final SharedPreferencesAsync _preferences;
   final Uuid _uuid;
   late final MatchHistoryStorage _history;
+  late final PlayerDirectoryStorage _playerStorage;
 
   Match? _match;
   MatchState? _state;
   List<Match> _historyEntries = const [];
+  PlayerDirectory _directory = PlayerDirectory();
   bool _isHydrated = false;
   final List<RallyEvent> _redoStack = [];
 
@@ -86,6 +94,12 @@ class MatchStore extends ChangeNotifier {
   /// Completed matches, newest first.
   List<Match> get history => _historyEntries;
 
+  /// The player registry: who the club knows about, and which spellings mean
+  /// which person.
+  PlayerDirectory get directory => _directory;
+
+  List<Player> get players => _directory.players;
+
   /// False until stored data has been read back.
   bool get isHydrated => _isHydrated;
 
@@ -99,14 +113,18 @@ class MatchStore extends ChangeNotifier {
       final results = await Future.wait([
         _preferences.getString(currentMatchKey),
         _history.load(),
+        _playerStorage.load(),
       ]);
 
       _historyEntries = results[1] as List<Match>;
+      _directory = results[2] as PlayerDirectory;
 
       final stored = results[0] as String?;
       if (stored != null && stored.isNotEmpty) {
         _setMatch(parseMatchJson(stored), clearRedo: true);
       }
+
+      await _backfillDirectory();
     } catch (_) {
       // Unreadable storage starts the app empty rather than blocking launch.
     } finally {
@@ -114,6 +132,36 @@ class MatchStore extends ChangeNotifier {
       _syncedCompletionKey = _completionKey;
       notifyListeners();
     }
+  }
+
+  /// Gives every player already in history a registry entry, so a directory
+  /// that has never been used still lists everyone the club has played.
+  ///
+  /// Grouping is by normalised name — the same rule profiles already used —
+  /// so this changes who appears, not how they are grouped.
+  Future<void> _backfillDirectory() async {
+    var directory = _directory;
+    var added = false;
+
+    for (final match in _historyEntries) {
+      for (final ref in [match.setup.playerA, match.setup.playerB]) {
+        if (directory.resolve(ref) != null) continue;
+        directory = directory.add(
+          Player(
+            id: _uuid.v4(),
+            fullName: ref.fullName.trim(),
+            club: ref.club,
+            country: ref.country,
+            createdAt: match.setup.createdAt,
+          ),
+        );
+        added = true;
+      }
+    }
+
+    if (!added) return;
+    _directory = directory;
+    await _playerStorage.save(directory);
   }
 
   String? get _completionKey {
@@ -175,14 +223,49 @@ class MatchStore extends ChangeNotifier {
     }).catchError((_) {});
   }
 
+  /// Returns the registry entry for [ref], creating one if the name is new.
+  ///
+  /// Called for both players at match start, so a match can never record a
+  /// player the directory does not know about.
+  Player _registerOrResolve(PlayerRef ref) {
+    final existing = _directory.resolve(ref);
+    if (existing != null) {
+      // Fill in club or country if this is the first time they were given.
+      if ((existing.club == null && ref.club != null) ||
+          (existing.country == null && ref.country != null)) {
+        final updated = existing.copyWith(
+          club: existing.club ?? ref.club,
+          country: existing.country ?? ref.country,
+        );
+        _directory = _directory.update(updated);
+        return updated;
+      }
+      return existing;
+    }
+
+    final created = Player(
+      id: _uuid.v4(),
+      fullName: ref.fullName.trim(),
+      club: ref.club,
+      country: ref.country,
+      createdAt: DateTime.now(),
+    );
+    _directory = _directory.add(created);
+    return created;
+  }
+
   void startMatch(StartMatchInput input) {
+    final playerA = _registerOrResolve(input.playerA);
+    final playerB = _registerOrResolve(input.playerB);
+    unawaited(_playerStorage.save(_directory));
+
     _commit(
       createMatch(
         matchId: _uuid.v4(),
         createdAt: DateTime.now(),
         bestOf: input.bestOf,
-        playerA: input.playerA,
-        playerB: input.playerB,
+        playerA: playerA.toRef(),
+        playerB: playerB.toRef(),
         firstServer: input.firstServer,
         firstServiceBox: input.firstServiceBox,
         event: input.event,
@@ -255,9 +338,49 @@ class MatchStore extends ChangeNotifier {
     }
   }
 
+  /// Folds one player into another. Every match that named the duplicate now
+  /// resolves to the surviving player; no stored match is rewritten.
+  Future<void> mergePlayers({
+    required String fromId,
+    required String intoId,
+  }) async {
+    final merged = _directory.merge(fromId: fromId, intoId: intoId);
+    if (identical(merged, _directory)) return;
+
+    _directory = merged;
+    notifyListeners();
+    try {
+      await _playerStorage.save(merged);
+    } catch (_) {
+      // The in-memory registry stays merged; the next write will retry.
+    }
+  }
+
+  /// Renames a player. The previous spelling keeps resolving to them, so the
+  /// matches they already played still find their profile.
+  Future<void> renamePlayer(String id, String fullName) async {
+    final player = _directory.byId(id);
+    final trimmed = fullName.trim();
+    if (player == null || trimmed.isEmpty) return;
+
+    _directory = _directory.update(player.copyWith(fullName: trimmed));
+    notifyListeners();
+    try {
+      await _playerStorage.save(_directory);
+    } catch (_) {
+      // As above — memory is authoritative until the next successful write.
+    }
+  }
+
+  /// Clears completed matches and the player registry together.
+  ///
+  /// The registry is built from those matches, so leaving it behind would keep
+  /// suggesting players the user believes they have just deleted.
   Future<void> clearHistory() async {
     try {
       _historyEntries = await _history.clear();
+      await _playerStorage.clear();
+      _directory = PlayerDirectory();
       notifyListeners();
     } catch (_) {
       // Leaves the list as-is if the write fails.

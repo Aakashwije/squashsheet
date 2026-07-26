@@ -23,7 +23,8 @@ class HistoryScreen extends StatelessWidget {
         title: const Text('Clear match history?'),
         content: Text(
           'This permanently deletes $count stored '
-          '${count == 1 ? 'match' : 'matches'}.',
+          '${count == 1 ? 'match' : 'matches'}, and the player profiles built '
+          'from them.',
         ),
         actions: [
           TextButton(

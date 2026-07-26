@@ -42,6 +42,9 @@ class AppButton extends StatelessWidget {
       button: true,
       enabled: !disabled,
       label: semanticLabel,
+      // A supplied label replaces the visible text rather than being read
+      // alongside it.
+      excludeSemantics: semanticLabel != null,
       child: Opacity(
         opacity: disabled ? 0.4 : 1,
         child: Material(
