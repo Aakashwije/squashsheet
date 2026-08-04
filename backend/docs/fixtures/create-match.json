@@ -1,0 +1,26 @@
+{
+  "id": "aaaaaaaa-0000-4000-8000-000000000001",
+  "bestOf": 5,
+  "mode": "regular",
+  "playerA": {
+    "id": "aaaaaaaa-0000-4000-8000-0000000000a1",
+    "fullName": "Ali Farag",
+    "club": "Wadi Degla",
+    "country": "EGY"
+  },
+  "playerB": {
+    "id": "aaaaaaaa-0000-4000-8000-0000000000b1",
+    "fullName": "Diego Elias",
+    "club": "Club Regatas",
+    "country": "PER"
+  },
+  "firstServer": "A",
+  "firstServiceBox": "R",
+  "event": "Development Open",
+  "division": "Men's A",
+  "round": "Final",
+  "court": "Court 1",
+  "refereeName": "R. Referee",
+  "markerName": "M. Marker",
+  "createdAt": "2026-08-04T09:00:00Z"
+}

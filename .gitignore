@@ -1,4 +1,5 @@
-# The Flutter app keeps its own ignore rules in flutter/.gitignore.
+# Each application keeps its own ignore rules: frontend/.gitignore and
+# backend/.gitignore.
 
 # macOS
 .DS_Store

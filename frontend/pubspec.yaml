@@ -1,0 +1,51 @@
+name: squashsheet
+description: "Professional squash match scoring — every rally officially recorded."
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.12.2
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  # State: a ChangeNotifier store, mirroring the React context the app had.
+  provider: ^6.1.2
+
+  # Routing with path parameters, replacing expo-router.
+  go_router: ^14.6.2
+
+  # Key/value persistence, replacing AsyncStorage.
+  shared_preferences: ^2.3.3
+
+  # Match and player identifiers, replacing expo-crypto.
+  uuid: ^4.5.1
+
+  # Locale-aware date and time formatting.
+  intl: ^0.19.0
+
+  # Official PDF scorecard, replacing expo-print + expo-sharing.
+  pdf: ^3.11.1
+  printing: ^5.13.4
+
+  # Cloud sync transport. dart:io has no web implementation, and the app ships
+  # to web from the same codebase; see lib/cloud/cloud_transport.dart.
+  http: ^1.2.2
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+  # InMemorySharedPreferencesAsync, so storage tests need no real device.
+  shared_preferences_platform_interface: ^2.4.1
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/brand/
+    # Embedded in the exported PDF; see scorecard_export.dart. Listed by file
+    # so the licence text alongside them is not shipped in the bundle.
+    - assets/fonts/Roboto-Regular.ttf
+    - assets/fonts/Roboto-Bold.ttf

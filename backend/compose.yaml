@@ -1,0 +1,59 @@
+# Local development environment.
+#
+#   docker compose up -d mongo     # just the database, API run from source
+#   docker compose --profile api up --build
+#
+# This file is for development only. It binds MongoDB to localhost and runs it
+# without authentication, which is fine on a laptop and is not a deployment
+# configuration.
+
+name: squashsheet
+
+services:
+  mongo:
+    image: mongo:8
+    restart: unless-stopped
+    # Bound to the loopback interface so the database is not reachable from
+    # the local network.
+    ports:
+      - "127.0.0.1:27017:27017"
+    environment:
+      MONGO_INITDB_DATABASE: squashsheet
+    volumes:
+      - mongo-data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  api:
+    # Opt in with: docker compose --profile api up --build
+    profiles: ["api"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      APP_ENV: development
+      HTTP_ADDR: ":8080"
+      MONGO_URI: mongodb://mongo:27017
+      MONGO_DATABASE: squashsheet
+      LOG_LEVEL: debug
+      LOG_FORMAT: text
+      # Development only. config.Load refuses to start with this set when
+      # APP_ENV is anything other than "development".
+      DEV_AUTH_ENABLED: "true"
+      CORS_ALLOWED_ORIGINS: "http://localhost:3000,http://localhost:8080"
+    depends_on:
+      mongo:
+        condition: service_healthy
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  mongo-data:

@@ -1,0 +1,63 @@
+{
+  "baseVersion": 0,
+  "clientId": "bbbbbbbb-0000-4000-8000-00000000d001",
+  "events": [
+    {
+      "id": "cccccccc-0000-4000-8000-000000000001",
+      "kind": "rally",
+      "clientSequence": 1,
+      "occurredAt": "2026-08-04T09:01:00Z",
+      "payload": { "winner": "A", "servedFrom": "R" }
+    },
+    {
+      "id": "cccccccc-0000-4000-8000-000000000002",
+      "kind": "rally",
+      "clientSequence": 2,
+      "occurredAt": "2026-08-04T09:01:30Z",
+      "payload": { "winner": "B" }
+    },
+    {
+      "id": "cccccccc-0000-4000-8000-000000000003",
+      "kind": "appeal",
+      "clientSequence": 3,
+      "occurredAt": "2026-08-04T09:02:00Z",
+      "payload": {
+        "by": "A",
+        "decision": "stroke",
+        "reason": "swing"
+      }
+    },
+    {
+      "id": "cccccccc-0000-4000-8000-000000000004",
+      "kind": "conduct",
+      "clientSequence": 4,
+      "occurredAt": "2026-08-04T09:02:30Z",
+      "payload": {
+        "against": "B",
+        "penalty": "warning",
+        "reason": "dissent"
+      }
+    },
+    {
+      "id": "cccccccc-0000-4000-8000-000000000005",
+      "kind": "rally",
+      "clientSequence": 5,
+      "occurredAt": "2026-08-04T09:03:00Z",
+      "payload": { "winner": "A" }
+    },
+    {
+      "id": "cccccccc-0000-4000-8000-000000000006",
+      "kind": "void",
+      "clientSequence": 6,
+      "occurredAt": "2026-08-04T09:03:10Z",
+      "payload": { "targetEventId": "cccccccc-0000-4000-8000-000000000005" }
+    },
+    {
+      "id": "cccccccc-0000-4000-8000-000000000007",
+      "kind": "restore",
+      "clientSequence": 7,
+      "occurredAt": "2026-08-04T09:03:20Z",
+      "payload": { "targetEventId": "cccccccc-0000-4000-8000-000000000005" }
+    }
+  ]
+}

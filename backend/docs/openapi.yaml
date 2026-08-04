@@ -1,0 +1,1128 @@
+openapi: 3.0.3
+
+info:
+  title: SquashSheet API
+  version: "1.0.0"
+  description: |
+    Cloud API for the SquashSheet match-scoring app.
+
+    The device is the source of truth while a match is being played: a referee
+    scores offline and syncs when there is a connection. This API stores the
+    canonical record and re-derives every score from the event log server-side.
+
+    ## Identity and tenancy
+
+    Every request under `/api/v1` needs a bearer token. Identity comes from the
+    verified token's `sub` claim; roles come from the stored club membership.
+    A `userId`, `clubId`, or `role` in a request body is ignored.
+
+    Requests are scoped to one club. Send `X-Club-Id`, or omit it if the caller
+    belongs to exactly one club. Naming a club the caller is not a member of
+    returns `404`, not `403` — confirming that a club or match exists is itself
+    a leak.
+
+    ## Roles
+
+    | Role | May do |
+    | --- | --- |
+    | `admin` | manage members, players, tournaments, and every match |
+    | `referee` | create matches, sync events, archive their own matches |
+    | `viewer` | read only |
+
+    ## Errors
+
+    Every failure returns the same envelope. Branch on `error.code`; quote
+    `error.requestId` when reporting a problem.
+
+servers:
+  - url: http://localhost:8080
+    description: Local development
+  - url: https://api.squashsheet.example
+    description: Deployment
+
+tags:
+  - name: Platform
+  - name: Matches
+  - name: Players
+  - name: Tournaments
+  - name: Statistics
+
+security:
+  - bearerAuth: []
+
+paths:
+  /healthz:
+    get:
+      tags: [Platform]
+      summary: Liveness probe
+      description: Reports that the process is running. Does not touch MongoDB.
+      security: []
+      responses:
+        "200":
+          description: The process is alive.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: ok }
+
+  /readyz:
+    get:
+      tags: [Platform]
+      summary: Readiness probe
+      description: |
+        Verifies MongoDB connectivity. Fails closed with `503` when the
+        database is unreachable, so an orchestrator removes the instance from
+        the pool rather than routing requests that are certain to fail.
+      security: []
+      responses:
+        "200":
+          description: Ready to serve.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: ready }
+        "503":
+          $ref: "#/components/responses/Unavailable"
+
+  /api/v1/me:
+    get:
+      tags: [Platform]
+      summary: The authenticated caller and their memberships
+      responses:
+        "200":
+          description: The caller's identity.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Me" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/players:
+    get:
+      tags: [Players]
+      summary: List players in the club
+      parameters:
+        - $ref: "#/components/parameters/ClubHeader"
+        - name: search
+          in: query
+          description: Prefix match on the normalised name.
+          schema: { type: string }
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: A page of players.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/Player" }
+                  nextCursor: { type: string }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+    post:
+      tags: [Players]
+      summary: Register a player
+      description: |
+        Idempotent on the normalised name. A name that already resolves — by its
+        own spelling or by an alias folded in during a merge — returns the
+        existing player with `200`; a genuinely new player returns `201`.
+      parameters:
+        - $ref: "#/components/parameters/ClubHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [fullName]
+              properties:
+                fullName: { type: string, example: Ali Farag }
+                club: { type: string }
+                country: { type: string }
+      responses:
+        "201":
+          description: The player was created.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Player" }
+        "200":
+          description: That name already refers to an existing player.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Player" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/v1/players/{playerId}:
+    parameters:
+      - $ref: "#/components/parameters/ClubHeader"
+      - name: playerId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Players]
+      summary: Read a player
+      responses:
+        "200":
+          description: The player.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Player" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      tags: [Players]
+      summary: Update a player
+      description: |
+        Renaming keeps the previous spelling as an alias, so matches already
+        recorded under the old name still resolve to this person. Omitted
+        fields are left alone.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                fullName: { type: string }
+                club: { type: string }
+                country: { type: string }
+      responses:
+        "200":
+          description: The updated player.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Player" }
+        "409":
+          description: Another player in the club already uses that name.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/players/{playerId}/merge:
+    parameters:
+      - $ref: "#/components/parameters/ClubHeader"
+      - name: playerId
+        in: path
+        required: true
+        description: The duplicate, which will be folded into the survivor.
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Players]
+      summary: Fold one player into another
+      description: |
+        Admin only. Every spelling that resolved to the duplicate now resolves
+        to the survivor. **No stored match is rewritten** — only the aliases
+        move — so a merge can never corrupt a scorecard. The duplicate's record
+        is retained with `mergedInto` set, so ids already written into stored
+        matches never dangle.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [intoPlayerId]
+              properties:
+                intoPlayerId: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The surviving player.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Player" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/tournaments:
+    get:
+      tags: [Tournaments]
+      summary: List tournaments
+      parameters:
+        - $ref: "#/components/parameters/ClubHeader"
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: A page of tournaments.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/Tournament" }
+                  nextCursor: { type: string }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [Tournaments]
+      summary: Create a tournament
+      parameters:
+        - $ref: "#/components/parameters/ClubHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                id:
+                  type: string
+                  format: uuid
+                  description: Optional client-supplied id, for offline creation.
+                name: { type: string }
+                division: { type: string }
+                venue: { type: string }
+                startsAt: { type: string, format: date-time }
+                endsAt: { type: string, format: date-time }
+      responses:
+        "201":
+          description: The tournament.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Tournament" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/v1/tournaments/{tournamentId}:
+    parameters:
+      - $ref: "#/components/parameters/ClubHeader"
+      - name: tournamentId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Tournaments]
+      summary: Read a tournament
+      responses:
+        "200":
+          description: The tournament.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Tournament" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      tags: [Tournaments]
+      summary: Update a tournament
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                division: { type: string }
+                venue: { type: string }
+                startsAt: { type: string, format: date-time }
+                endsAt: { type: string, format: date-time }
+      responses:
+        "200":
+          description: The updated tournament.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Tournament" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/matches:
+    get:
+      tags: [Matches]
+      summary: List matches
+      description: |
+        Returns summaries — the setup and projection without the event log,
+        because a page of matches carrying their full logs would be megabytes
+        of JSON to render a list of scores. Use `GET /matches/{matchId}` or
+        `/events` for the log.
+      parameters:
+        - $ref: "#/components/parameters/ClubHeader"
+        - name: tournamentId
+          in: query
+          schema: { type: string, format: uuid }
+        - name: playerId
+          in: query
+          description: Matches this player appeared in, on either side.
+          schema: { type: string }
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [inProgress, completed, archived]
+        - name: from
+          in: query
+          description: Match creation time, inclusive lower bound (RFC 3339).
+          schema: { type: string, format: date-time }
+        - name: to
+          in: query
+          description: Match creation time, inclusive upper bound (RFC 3339).
+          schema: { type: string, format: date-time }
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: A page of match summaries.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/MatchSummary" }
+                  nextCursor: { type: string }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+    post:
+      tags: [Matches]
+      summary: Create a match
+      description: |
+        Creates an immutable setup and an empty event log. Idempotent on the
+        supplied `id`: a device retrying after a dropped response gets the
+        match it already created (`200`) rather than a duplicate.
+
+        The setup is immutable once created. There is no endpoint that changes
+        it, because the scorecard is generated from the same record the live
+        screen used.
+      parameters:
+        - $ref: "#/components/parameters/ClubHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateMatchRequest" }
+      responses:
+        "201":
+          description: The match was created.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Match" }
+        "200":
+          description: A match with this id already exists.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Match" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/v1/matches/{matchId}:
+    parameters:
+      - $ref: "#/components/parameters/ClubHeader"
+      - name: matchId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Matches]
+      summary: Read a match, including its full event log
+      responses:
+        "200":
+          description: The match.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Match" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/matches/{matchId}/events:
+    parameters:
+      - $ref: "#/components/parameters/ClubHeader"
+      - name: matchId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: afterVersion
+        in: query
+        description: Return only events assigned a version greater than this.
+        schema: { type: integer, format: int64, default: 0 }
+    get:
+      tags: [Matches]
+      summary: Read the events a client is missing
+      responses:
+        "200":
+          description: The events, oldest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  matchId: { type: string, format: uuid }
+                  serverVersion: { type: integer, format: int64 }
+                  events:
+                    type: array
+                    items: { $ref: "#/components/schemas/Event" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/matches/{matchId}/sync:
+    parameters:
+      - $ref: "#/components/parameters/ClubHeader"
+      - name: matchId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Matches]
+      summary: Append offline events and get back the derived projection
+      description: |
+        The offline-first entry point.
+
+        - **Idempotent.** Event ids are client-generated and stable. An event
+          already on the log is reported in `duplicateEventIds` and never
+          appended twice, so retrying after a dropped response is safe.
+        - **Atomic per match.** The accepted events are applied in one
+          conditional update, guarded by the version they were validated
+          against.
+        - **Validated against the server's projection.** An event is checked
+          against the score as it stands at that point in the batch. When one
+          is rejected, the valid prefix still commits and the rest of the batch
+          is reported in `rejectedEvents`.
+        - **Never merged.** A competing write from another device returns `409`
+          with the current version and the events this client has not seen. Two
+          live scoring sequences are never silently interleaved.
+
+        The score is always re-derived server-side from the setup plus the log.
+        A client-supplied score or projection is ignored.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SyncRequest" }
+      responses:
+        "200":
+          description: The batch was processed.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SyncResponse" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: |
+            A competing write, or the match is archived. A `version_conflict`
+            carries the current version, the events the client is missing, and
+            the authoritative projection.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ConflictEnvelope" }
+        "413": { $ref: "#/components/responses/TooLarge" }
+
+  /api/v1/matches/{matchId}/archive:
+    parameters:
+      - $ref: "#/components/parameters/ClubHeader"
+      - name: matchId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Matches]
+      summary: Archive a match
+      description: |
+        Retires a match from the working list. There is no delete: an official
+        match record is never removed through the public API, and the event log
+        stays intact underneath. A referee may archive a match they created; an
+        admin may archive any.
+      responses:
+        "200":
+          description: The archived match summary.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MatchSummary" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: The match changed while it was being archived.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+
+  /api/v1/statistics:
+    get:
+      tags: [Statistics]
+      summary: Club-scoped match statistics
+      description: |
+        Aggregated from counters denormalised onto each match at write time, so
+        this is an indexed match plus one group — no event logs are replayed.
+        Accepts the same filters as the match list.
+      parameters:
+        - $ref: "#/components/parameters/ClubHeader"
+        - name: tournamentId
+          in: query
+          schema: { type: string, format: uuid }
+        - name: playerId
+          in: query
+          schema: { type: string }
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [inProgress, completed, archived]
+        - name: from
+          in: query
+          schema: { type: string, format: date-time }
+        - name: to
+          in: query
+          schema: { type: string, format: date-time }
+      responses:
+        "200":
+          description: The statistics.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Statistics" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        An OIDC access token, verified against `JWT_JWKS_URL` with the
+        configured issuer and audience.
+
+        In local development only, with `DEV_AUTH_ENABLED=true` and
+        `APP_ENV=development`, the API also accepts `dev:<userId>` unsigned.
+        Startup fails if that flag is set in any other environment.
+
+  parameters:
+    ClubHeader:
+      name: X-Club-Id
+      in: header
+      required: false
+      description: |
+        The club this request is scoped to. Optional when the caller belongs to
+        exactly one club. Naming a club the caller is not a member of returns
+        `404`.
+      schema: { type: string, format: uuid }
+
+    Cursor:
+      name: cursor
+      in: query
+      description: |
+        Opaque keyset cursor from a previous response's `nextCursor`. Keyset
+        rather than offset, so a desk paging through matches while new rallies
+        land sees no duplicates or gaps.
+      schema: { type: string }
+
+    Limit:
+      name: limit
+      in: query
+      description: Page size. Clamped to the configured maximum.
+      schema: { type: integer, minimum: 1, default: 25, maximum: 100 }
+
+  responses:
+    BadRequest:
+      description: The request was malformed or failed validation.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+    Unauthorized:
+      description: No token, or the token was not valid.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+    Forbidden:
+      description: The caller's role does not permit this.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+    NotFound:
+      description: |
+        No such record — or it belongs to another club, which is deliberately
+        the same answer.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+    TooLarge:
+      description: The request body exceeded the configured limit.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+    Unavailable:
+      description: A dependency is unavailable.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+
+  schemas:
+    ErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, requestId]
+          properties:
+            code:
+              type: string
+              enum:
+                - validation_failed
+                - not_found
+                - conflict
+                - version_conflict
+                - unauthorized
+                - forbidden
+                - payload_too_large
+                - service_unavailable
+                - internal_error
+            message: { type: string }
+            requestId: { type: string }
+
+    ConflictEnvelope:
+      allOf:
+        - $ref: "#/components/schemas/ErrorEnvelope"
+        - type: object
+          properties:
+            serverVersion: { type: integer, format: int64 }
+            eventsSinceBaseVersion:
+              type: array
+              items: { $ref: "#/components/schemas/Event" }
+            projection: { $ref: "#/components/schemas/Projection" }
+
+    Me:
+      type: object
+      properties:
+        userId: { type: string }
+        email: { type: string }
+        name: { type: string }
+        activeClubId: { type: string, format: uuid }
+        clubs:
+          type: array
+          items:
+            type: object
+            properties:
+              clubId: { type: string, format: uuid }
+              name: { type: string }
+              role: { type: string, enum: [admin, referee, viewer] }
+
+    Player:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        clubId: { type: string, format: uuid }
+        fullName: { type: string }
+        normalizedName:
+          type: string
+          description: |
+            Case, padding, and repeated inner spaces folded away. Unique within
+            a club.
+        club: { type: string }
+        country: { type: string }
+        aliases:
+          type: array
+          description: Normalised spellings that resolve to this player.
+          items: { type: string }
+        mergedInto:
+          type: string
+          format: uuid
+          description: Set when this record was folded into another.
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    Tournament:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        clubId: { type: string, format: uuid }
+        name: { type: string }
+        division: { type: string }
+        venue: { type: string }
+        startsAt: { type: string, format: date-time }
+        endsAt: { type: string, format: date-time }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    PlayerRef:
+      type: object
+      description: |
+        A record of what was typed at match creation, not a foreign key. The
+        registry decides which refs mean the same person, which is why merging
+        duplicates rewrites no stored match.
+      required: [id, fullName]
+      properties:
+        id: { type: string }
+        fullName: { type: string }
+        club: { type: string }
+        country: { type: string }
+
+    Setup:
+      type: object
+      description: Fixed at match creation and never mutated once scoring starts.
+      properties:
+        matchId: { type: string, format: uuid }
+        createdAtIso: { type: string, format: date-time }
+        mode: { type: string, enum: [regular, elite, training] }
+        bestOf: { type: integer, enum: [3, 5] }
+        playerA: { $ref: "#/components/schemas/PlayerRef" }
+        playerB: { $ref: "#/components/schemas/PlayerRef" }
+        firstServer: { type: string, enum: [A, B] }
+        firstServiceBox: { type: string, enum: [L, R] }
+        tournamentId: { type: string, format: uuid }
+        event: { type: string }
+        division: { type: string }
+        round: { type: string }
+        court: { type: string }
+        refereeName: { type: string }
+        markerName: { type: string }
+
+    CreateMatchRequest:
+      type: object
+      required: [bestOf, playerA, playerB, firstServer]
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: |
+            Optional. Supply the id the device already wrote into its local
+            record, so a match started offline keeps one identity.
+        bestOf: { type: integer, enum: [3, 5] }
+        mode:
+          type: string
+          enum: [regular, elite, training]
+          default: regular
+        playerA: { $ref: "#/components/schemas/PlayerRef" }
+        playerB: { $ref: "#/components/schemas/PlayerRef" }
+        firstServer: { type: string, enum: [A, B] }
+        firstServiceBox:
+          type: string
+          enum: [L, R]
+          default: R
+        tournamentId: { type: string, format: uuid }
+        event: { type: string }
+        division: { type: string }
+        round: { type: string }
+        court: { type: string }
+        refereeName: { type: string }
+        markerName: { type: string }
+        createdAt:
+          type: string
+          format: date-time
+          description: The device's match-creation time.
+
+    EventPayload:
+      type: object
+      description: |
+        Only the fields belonging to the event's `kind` may be set; a payload
+        that mixes kinds is rejected.
+      properties:
+        servedFrom:
+          type: string
+          enum: [L, R]
+          description: |
+            rally, appeal, conduct. Omit to let the server fill in the box its
+            projection says is due — the same default the device applies.
+        winner:
+          type: string
+          enum: [A, B]
+          description: rally. The point recipient.
+        by:
+          type: string
+          enum: [A, B]
+          description: appeal. The appealing player.
+        decision:
+          type: string
+          enum: [no-let, yes-let, stroke]
+          description: appeal. The final decision, WSF Rule 8.
+        votes:
+          type: array
+          maxItems: 3
+          minItems: 3
+          description: |
+            appeal, elite finals only. The three panel votes. If present, the
+            decision must equal the panel's resolution — majority wins, and
+            three different answers resolve to a yes let.
+          items:
+            type: string
+            enum: [no-let, yes-let, stroke]
+        videoReview:
+          type: boolean
+          description: appeal. The decision was confirmed or changed on review.
+        against:
+          type: string
+          enum: [A, B]
+          description: conduct. The offending player.
+        penalty:
+          type: string
+          enum: [warning, stroke, game, match]
+          description: conduct. WSF Rule 15.
+        reason:
+          type: string
+          description: |
+            appeal (access, swing, front-wall, turning, further-attempt,
+            safety, unsighted, ball-hit-opponent, other) or conduct (dissent,
+            racket-abuse, physical-abuse, verbal-abuse, dangerous-play,
+            time-wasting, coaching, unsportsmanlike).
+        targetEventId:
+          type: string
+          format: uuid
+          description: void, restore. The scoring event being retracted or reinstated.
+
+    Event:
+      type: object
+      description: |
+        One entry in the append-only match log. Nothing ever rewrites or
+        removes an event; undo is a `void` and redo is a `restore`. See
+        docs/undo-redo.md.
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Client-generated and stable. This is what makes sync idempotent.
+        kind:
+          type: string
+          enum: [rally, appeal, conduct, void, restore]
+        actorId:
+          type: string
+          description: Server-assigned from the verified token.
+        clientId: { type: string }
+        clientSequence: { type: integer, format: int64 }
+        occurredAt:
+          type: string
+          format: date-time
+          description: The client's timestamp — when the rally was actually played.
+        receivedAt:
+          type: string
+          format: date-time
+          description: Server-assigned. The only timestamp trusted across devices.
+        version:
+          type: integer
+          format: int64
+          description: The server version this event was assigned when accepted.
+        payload: { $ref: "#/components/schemas/EventPayload" }
+
+    GameScore:
+      type: object
+      properties:
+        gameNo: { type: integer }
+        scoreA: { type: integer }
+        scoreB: { type: integer }
+        winner: { type: string, enum: [A, B] }
+        isTieBreak:
+          type: boolean
+          description: Reached 10-10, so the game needed a two-point lead.
+        startedAt: { type: string, format: date-time }
+        endedAt: { type: string, format: date-time }
+
+    Projection:
+      type: object
+      description: |
+        Derived server-side from the setup plus the event log on every accepted
+        batch. Never taken from a client.
+      properties:
+        status: { type: string, enum: [inProgress, completed, archived] }
+        winnerId:
+          type: string
+          description: The winning side's PlayerRef id, absent while undecided.
+        winnerSide: { type: string, enum: [A, B] }
+        startedAt: { type: string, format: date-time }
+        completedAt: { type: string, format: date-time }
+        score:
+          type: object
+          properties:
+            gamesWonA: { type: integer }
+            gamesWonB: { type: integer }
+            games:
+              type: array
+              items: { $ref: "#/components/schemas/GameScore" }
+            summary:
+              type: string
+              example: "11-9, 8-11, 11-4"
+              description: Completed games, from player A's perspective.
+            currentGameNo: { type: integer }
+            currentScoreA: { type: integer }
+            currentScoreB: { type: integer }
+            server: { type: string, enum: [A, B] }
+            serviceBox: { type: string, enum: [L, R] }
+            boxChoiceOpen:
+              type: boolean
+              description: |
+                The incoming server may pick either box — the start of a game,
+                or after a hand-out. WSF Rule 4.
+        stats:
+          type: object
+          properties:
+            pointCount:
+              type: integer
+              description: Entries that put a point on the board.
+            entryCount:
+              type: integer
+              description: Every effective entry, including lets and warnings.
+            completedGames: { type: integer }
+            tieBreakGames: { type: integer }
+            appeals: { type: integer }
+            appealsByDecision:
+              type: object
+              additionalProperties: { type: integer }
+            conduct: { type: integer }
+            conductByPenalty:
+              type: object
+              additionalProperties: { type: integer }
+            voidedEvents:
+              type: integer
+              description: Retracted scoring events still held on the record.
+            durationSeconds: { type: integer }
+
+    Match:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        clubId: { type: string, format: uuid }
+        createdBy: { type: string }
+        setup: { $ref: "#/components/schemas/Setup" }
+        events:
+          type: array
+          items: { $ref: "#/components/schemas/Event" }
+        projection: { $ref: "#/components/schemas/Projection" }
+        version:
+          type: integer
+          format: int64
+          description: |
+            Increments once per accepted event. Also the optimistic-concurrency
+            token: sync sends it as `baseVersion`.
+        archived: { type: boolean }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    MatchSummary:
+      type: object
+      description: A match without its event log, for list endpoints.
+      properties:
+        id: { type: string, format: uuid }
+        clubId: { type: string, format: uuid }
+        createdBy: { type: string }
+        setup: { $ref: "#/components/schemas/Setup" }
+        projection: { $ref: "#/components/schemas/Projection" }
+        version: { type: integer, format: int64 }
+        archived: { type: boolean }
+        eventCount: { type: integer }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    SyncRequest:
+      type: object
+      required: [baseVersion, clientId, events]
+      properties:
+        baseVersion:
+          type: integer
+          format: int64
+          description: |
+            The server version this client is up to date with. Anything
+            appended since, that this batch is not itself re-sending, is a
+            competing write and returns `409`.
+        clientId:
+          type: string
+          description: |
+            Stable device identifier, so a match can tell this device's retries
+            from a second device scoring the same court.
+        events:
+          type: array
+          description: |
+            In client order, with strictly increasing `clientSequence`. Capped
+            by `MAX_SYNC_BATCH`.
+          items:
+            type: object
+            required: [id, kind, clientSequence, occurredAt, payload]
+            properties:
+              id: { type: string, format: uuid }
+              kind:
+                type: string
+                enum: [rally, appeal, conduct, void, restore]
+              clientSequence: { type: integer, format: int64 }
+              occurredAt: { type: string, format: date-time }
+              payload: { $ref: "#/components/schemas/EventPayload" }
+
+    SyncResponse:
+      type: object
+      required:
+        - matchId
+        - serverVersion
+        - acceptedEventIds
+        - duplicateEventIds
+        - rejectedEvents
+        - projection
+        - eventsSinceBaseVersion
+      properties:
+        matchId: { type: string, format: uuid }
+        serverVersion: { type: integer, format: int64 }
+        acceptedEventIds:
+          type: array
+          items: { type: string, format: uuid }
+        duplicateEventIds:
+          type: array
+          description: Already on the log. A retry, not an error.
+          items: { type: string, format: uuid }
+        rejectedEvents:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: string, format: uuid }
+              reason: { type: string }
+        projection: { $ref: "#/components/schemas/Projection" }
+        eventsSinceBaseVersion:
+          type: array
+          description: Everything past `baseVersion`, so the client can reconcile.
+          items: { $ref: "#/components/schemas/Event" }
+
+    Statistics:
+      type: object
+      properties:
+        matches:
+          type: object
+          properties:
+            total: { type: integer }
+            completed: { type: integer }
+            inProgress: { type: integer }
+            archived: { type: integer }
+        games:
+          type: object
+          properties:
+            completed: { type: integer }
+            tieBreaks: { type: integer }
+        rallies:
+          type: object
+          properties:
+            points: { type: integer }
+            entries: { type: integer }
+            averagePerMatch: { type: number }
+            longestMatch: { type: integer }
+        durations:
+          type: object
+          properties:
+            averageMinutes: { type: number }
+            longestMinutes: { type: number }
+        appeals:
+          type: object
+          properties:
+            total: { type: integer }
+            byType:
+              type: object
+              additionalProperties: { type: integer }
+        conduct:
+          type: object
+          properties:
+            total: { type: integer }
+            byType:
+              type: object
+              additionalProperties: { type: integer }
+        auditVoids:
+          type: integer
+          description: Retracted scoring events retained across the club's matches.

@@ -1,0 +1,27 @@
+# Keep the build context to what the build actually needs: source, go.mod,
+# go.sum. Everything else either bloats the context or must never reach an
+# image layer.
+
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+
+# Build output
+bin/
+coverage.out
+*.test
+
+# Version control and editor state
+.git
+.gitignore
+.idea
+.vscode
+*.swp
+.DS_Store
+
+# Docs and ops files: not needed to compile the binary
+README.md
+compose.yaml
+Dockerfile
+.dockerignore
